@@ -15,6 +15,14 @@ export const maxDuration = 60;
 
 const MAX_BYTES = 64 * 1024;
 
+// Explicit production receiver identity for ASTRA.
+const CONNECT_VERIFICATION = {
+  path: "/api/jetpost-wake",
+  projectId: "prj_PDOVGtU3qL7kR8wAQmWiOteGauAJ",
+  environment: "production",
+  ownerId: "team_MZidWohhqw7BTdcs1vi9W20G",
+};
+
 function send(res, status, body) {
   return res.status(status).json(body);
 }
@@ -55,6 +63,16 @@ function createHeaders(incoming) {
   }
 
   return headers;
+}
+
+function hasHeader(req, name) {
+  const value = req.headers[name.toLowerCase()];
+
+  if (typeof value === "string") {
+    return value.trim().length > 0;
+  }
+
+  return Array.isArray(value) && value.length > 0;
 }
 
 function getOidcToken(req) {
@@ -106,15 +124,40 @@ export default async function handler(req, res) {
       }
     );
 
-    delivery = await experimental_verifyMcpEvent(request, {
-      path: "/api/jetpost-wake",
-    });
+    delivery = await experimental_verifyMcpEvent(
+      request,
+      CONNECT_VERIFICATION
+    );
   } catch (error) {
     console.error("Connect event verification failed:", {
+      name: error?.name ?? null,
       code: error?.code ?? null,
       message: String(
         error?.message ?? "Unknown verification error"
       ).slice(0, 240),
+
+      receiver: {
+        host: String(req.headers.host ?? "").slice(0, 160),
+        path: (() => {
+          try {
+            return new URL(
+              req.url,
+              `https://${req.headers.host ?? "localhost"}`
+            ).pathname;
+          } catch {
+            return "unparseable";
+          }
+        })(),
+
+        hasAuthorization: hasHeader(req, "authorization"),
+        hasVercelOidcToken: hasHeader(
+          req,
+          "x-vercel-oidc-token"
+        ),
+        hasVercelRequestId: hasHeader(req, "x-vercel-id"),
+      },
+
+      verifier: CONNECT_VERIFICATION,
     });
 
     return send(
@@ -146,7 +189,6 @@ export default async function handler(req, res) {
       });
     }
 
-    // Missing bindings and processing failures are retryable.
     return send(res, 503, {
       ok: false,
       error: "Event processing failed.",
