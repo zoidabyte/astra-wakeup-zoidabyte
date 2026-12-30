@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/jetpost-wake.js": {
+      "maxDuration": 10
+    }
+  }
+}
