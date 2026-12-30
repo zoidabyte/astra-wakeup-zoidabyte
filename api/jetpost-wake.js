@@ -57,6 +57,45 @@ function createHeaders(incoming) {
   return headers;
 }
 
+function getSafeDiagnostics(req, body) {
+  let payloadKeys = [];
+
+  try {
+    const parsed = JSON.parse(body.toString("utf8"));
+
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+    ) {
+      payloadKeys = Object.keys(parsed).slice(0, 40);
+    } else {
+      payloadKeys = ["<json-non-object>"];
+    }
+  } catch {
+    payloadKeys = ["<non-json-or-empty>"];
+  }
+
+  const authorization = req.headers.authorization;
+
+  const authorizationScheme =
+    typeof authorization === "string"
+      ? authorization.trim().split(/\s+/, 1)[0] || "<empty>"
+      : "<absent>";
+
+  return {
+    path: "/api/jetpost-wake",
+    method: req.method,
+    headerNames: Object.keys(req.headers)
+      .map((name) => name.toLowerCase())
+      .sort(),
+    authorizationScheme,
+    contentType: req.headers["content-type"] ?? null,
+    payloadBytes: body.length,
+    payloadKeys,
+  };
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
@@ -99,6 +138,12 @@ export default async function handler(req, res) {
       }
     );
   } catch (error) {
+    // Temporary diagnostics. Never log secret values or message contents.
+    console.error(
+      "Webhook verification diagnostics:",
+      getSafeDiagnostics(req, body)
+    );
+
     console.error(
       "Connect event verification failed:",
       error?.message
