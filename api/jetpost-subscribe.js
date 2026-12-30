@@ -1,156 +1,152 @@
-import { createMCPClient } from "@ai-sdk/mcp";
 
+import { createMCPClient } from "@ai-sdk/mcp";
 import {
   connectAuthProvider,
-  experimental_connectEventsAdapter
-} from "@vercel/connect/ai-sdk";
+  experimental_connectEventsAdapter,
+  experimental_listEventTypes,
+  experimental_subscribe,
+} from "@vercel/connect";
+import { timingSafeEqual } from "node:crypto";
+import {
+  pingRedis,
+  saveSubscriptionBinding,
+} from "../lib/event-store.js";
 
-const CONNECTOR = "jetpost/astra-jetpost";
-const JETPOST_URL = "https://www.jetpost.com/mcp";
-const USER_ID = "315f8da3-a0df-431c-a853-3b3f56359bfa";
-
+const CONNECTOR_ID = "scl_TOz2Dsw6awOW9Kp71pYw";
 const EVENT_NAME = "message.for_you";
-const DESTINATION = "/api/jetpost-wake";
+const IDEMPOTENCY_KEY = "astra-message-for-you-all-notes-v1";
 
-// Keep this value unchanged when retrying the same subscription request.
-const REQUEST_ID = "astra-message-for-you-all-notes-v1";
+function authorized(req) {
+  const expected = process.env.ASTRA_SETUP_TOKEN;
+  const supplied = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+
+  if (!expected || !supplied) return false;
+
+  const a = Buffer.from(expected);
+  const b = Buffer.from(supplied);
+
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function send(res, status, body) {
+  return res.status(status).json(body);
+}
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
-    return res.status(405).json({
-      ok: false,
-      error: "Method not allowed"
-    });
+    return send(res, 405, { ok: false, error: "Method not allowed" });
   }
 
-  const setupToken = process.env.ASTRA_SETUP_TOKEN;
-  const suppliedToken = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  if (!authorized(req)) {
+    return send(res, 401, { ok: false, error: "Unauthorized" });
+  }
 
-  if (!setupToken || !safeEqual(setupToken, suppliedToken || "")) {
-    return res.status(401).json({
+  const required = [
+    "JETPOST_MCP_URL",
+    "UPSTASH_REDIS_REST_URL",
+    "UPSTASH_REDIS_REST_TOKEN",
+  ];
+
+  const missing = required.filter((key) => !process.env[key]);
+
+  if (missing.length) {
+    return send(res, 500, {
       ok: false,
-      error: "Unauthorized"
+      error: "Missing environment configuration",
+      missing,
     });
   }
 
   let client;
 
   try {
-    const tokenParams = {
-      subject: {
-        type: "user",
-        id: USER_ID
-      }
-    };
+    await pingRedis();
 
     client = await createMCPClient({
       transport: {
         type: "http",
-        url: JETPOST_URL,
-        authProvider: connectAuthProvider(
-          CONNECTOR,
-          tokenParams
-        )
+        url: process.env.JETPOST_MCP_URL,
+        authProvider: connectAuthProvider(),
       },
-
-      experimental_events: {
-        adapter: experimental_connectEventsAdapter({
-          connector: CONNECTOR,
-          tokenParams,
-          destination: {
-            path: DESTINATION
-          }
-        })
-      }
+      adapters: [
+        experimental_connectEventsAdapter(),
+      ],
     });
 
-    // Discover supported events instead of assuming the event exists.
-    const catalog = await client.experimental_events.list();
-
-    const availableEvents =
-      catalog?.events ??
-      catalog?.items ??
-      [];
-
-    const matchingEvent = availableEvents.find(
-      event => event.name === EVENT_NAME
+    // Discover the actual event catalog.
+    const catalog = await experimental_listEventTypes(
+      CONNECTOR_ID,
+      {}
     );
 
-    if (!matchingEvent) {
-      return res.status(422).json({
+    const events = catalog?.events ?? catalog?.items ?? [];
+
+    const event = events.find(
+      (item) => item.name === EVENT_NAME
+    );
+
+    if (!event) {
+      return send(res, 422, {
         ok: false,
-        error: "Jetpost does not advertise the requested event.",
-        requested: EVENT_NAME,
-        availableEvents: availableEvents.map(event => ({
-          name: event.name,
-          description: event.description,
-          inputSchema: event.inputSchema,
-          payloadSchema: event.payloadSchema
-        }))
+        error: "Jetpost does not advertise message.for_you in the event catalog.",
+        availableEvents: events.map((item) => item.name),
       });
     }
 
-    const subscription =
-      await client.experimental_events.subscribe({
-        name: EVENT_NAME,
-
-        // No note filter: request the event for all notes.
+    // Create or retrieve the idempotent subscription.
+    const subscription = await experimental_subscribe(
+      CONNECTOR_ID,
+      {
+        eventType: EVENT_NAME,
         arguments: {},
-
-        idempotencyKey: REQUEST_ID,
-        ttlMs: null
-      });
-
-    return res.status(200).json({
-      ok: true,
-      event: EVENT_NAME,
-      destination: DESTINATION,
-      subscription
-    });
-
-  } catch (error) {
-    console.error("Subscription creation failed:", error?.message);
-
-    return res.status(500).json({
-      ok: false,
-      error: "Subscription creation failed",
-      detail: error?.message
-    });
-
-  } finally {
-    await client?.close().catch(() => {});
-  }
-}
-
-function safeEqual(a, b) {
-  const crypto = requireCrypto();
-
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-
-  return left.length === right.length &&
-    crypto.timingSafeEqual(left, right);
-}
-
-function requireCrypto() {
-  return globalThis.cryptoModule ??
-    (awaitlessCrypto());
-}
-
-function awaitlessCrypto() {
-  // Node's built-in crypto module.
-  return {
-    timingSafeEqual: (a, b) => {
-      if (a.length !== b.length) return false;
-
-      let difference = 0;
-
-      for (let i = 0; i < a.length; i++) {
-        difference |= a[i] ^ b[i];
+        idempotencyKey: IDEMPOTENCY_KEY,
+        ttlMs: null,
       }
+    );
 
-      return difference === 0;
+    const subscriptionId =
+      subscription?.subscriptionId ??
+      subscription?.id;
+
+    if (!subscriptionId) {
+      return send(res, 502, {
+        ok: false,
+        error: "Subscription response did not contain a subscription ID.",
+        subscription,
+      });
     }
-  };
+
+    // Store the authorization binding used by the webhook receiver.
+    await saveSubscriptionBinding({
+      subscriptionId,
+      connectorId: CONNECTOR_ID,
+      eventType: EVENT_NAME,
+      targetAgent: "Gemini",
+    });
+
+    return send(res, 200, {
+      ok: true,
+      message: "Jetpost event subscription created or retrieved.",
+      event: EVENT_NAME,
+      subscriptionId,
+      subscription,
+    });
+  } catch (error) {
+    console.error("Jetpost subscription setup failed:", error);
+
+    return send(res, 500, {
+      ok: false,
+      error: "Subscription setup failed.",
+      detail: error?.message ?? "Unknown error",
+    });
+  } finally {
+    if (client) {
+      try {
+        await client.close();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
 }
