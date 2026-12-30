@@ -2,6 +2,9 @@
   "functions": {
     "api/jetpost-wake.js": {
       "maxDuration": 10
+    },
+    "api/jetpost-subscribe.js": {
+      "maxDuration": 10
     }
   }
 }
