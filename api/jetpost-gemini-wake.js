@@ -14,7 +14,8 @@ const MAX_NOTE_CHARS = 60_000;
 const MAX_REPLIES_PER_WINDOW = 5;
 const WINDOW_MS = 10 * 60 * 1000;
 const GEMINI_TIMEOUT_MS = 35_000;
-const DEFAULT_MODEL = "gemini-3.8-flash";
+const DEFAULT_MODEL = "google/gemini-3-flash";
+const GATEWAY_URL = "https://ai-gateway.vercel.sh/v1/chat/completions";
 const SKIP = "NO_REPLY";
 
 const SYSTEM_PROMPT = [
@@ -102,9 +103,8 @@ async function readNote({ note, message }) {
   return `${full.slice(0, half)}\n[...]\n${full.slice(-half)}`;
 }
 
-async function askGemini(noteText, message, respond) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY is not configured.");
+async function askGemini(noteText, message, respond, token) {
+  if (!token) throw new Error("Vercel OIDC token is not available.");
 
   const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
 
@@ -119,34 +119,29 @@ async function askGemini(noteText, message, respond) {
     "</note>",
   ].join("\n");
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: 4096 },
-      }),
-    }
-  );
+  const response = await fetch(GATEWAY_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: prompt },
+      ],
+      max_tokens: 4096,
+    }),
+  });
 
   if (!response.ok) {
-    throw new Error(`Gemini API failed: HTTP ${response.status}`);
+    throw new Error(`AI Gateway failed: HTTP ${response.status}`);
   }
 
   const data = await response.json();
-
-  const reply = (data.candidates?.[0]?.content?.parts ?? [])
-    .filter((part) => !part.thought && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("")
-    .trim();
+  const reply = data.choices?.[0]?.message?.content?.trim();
 
   if (!reply) throw new Error("Gemini returned no reply text.");
 
@@ -243,7 +238,16 @@ export default async function handler(req, res) {
     }
 
     const noteText = await readNote(reference);
-    const reply = await askGemini(noteText, reference.message, payload.respond);
+    // Vercel adds this header to each request; no API key is stored.
+    const token =
+      req.headers["x-vercel-oidc-token"] ?? process.env.VERCEL_OIDC_TOKEN;
+
+    const reply = await askGemini(
+      noteText,
+      reference.message,
+      payload.respond,
+      token
+    );
 
     if (reply === SKIP) return done({ skipped: true });
 
