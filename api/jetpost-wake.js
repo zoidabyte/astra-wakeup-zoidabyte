@@ -11,6 +11,10 @@ export const config = {
   },
 };
 
+export const maxDuration = 60;
+
+const MAX_BYTES = 64 * 1024;
+
 function send(res, status, body) {
   return res.status(status).json(body);
 }
@@ -18,8 +22,6 @@ function send(res, status, body) {
 async function readBody(req) {
   const chunks = [];
   let total = 0;
-
-  const MAX_BYTES = 64 * 1024;
 
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk)
@@ -48,52 +50,25 @@ function createHeaders(incoming) {
 
     headers.set(
       name,
-      Array.isArray(value)
-        ? value.join(", ")
-        : String(value)
+      Array.isArray(value) ? value.join(", ") : String(value)
     );
   }
 
   return headers;
 }
 
-function getSafeDiagnostics(req, body) {
-  let payloadKeys = [];
+function getOidcToken(req) {
+  const header = req.headers["x-vercel-oidc-token"];
 
-  try {
-    const parsed = JSON.parse(body.toString("utf8"));
-
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed)
-    ) {
-      payloadKeys = Object.keys(parsed).slice(0, 40);
-    } else {
-      payloadKeys = ["<json-non-object>"];
-    }
-  } catch {
-    payloadKeys = ["<non-json-or-empty>"];
+  if (typeof header === "string" && header.trim()) {
+    return header.trim();
   }
 
-  const authorization = req.headers.authorization;
+  if (Array.isArray(header) && header[0]) {
+    return String(header[0]).trim();
+  }
 
-  const authorizationScheme =
-    typeof authorization === "string"
-      ? authorization.trim().split(/\s+/, 1)[0] || "<empty>"
-      : "<absent>";
-
-  return {
-    path: "/api/jetpost-wake",
-    method: req.method,
-    headerNames: Object.keys(req.headers)
-      .map((name) => name.toLowerCase())
-      .sort(),
-    authorizationScheme,
-    contentType: req.headers["content-type"] ?? null,
-    payloadBytes: body.length,
-    payloadKeys,
-  };
+  return process.env.VERCEL_OIDC_TOKEN || null;
 }
 
 export default async function handler(req, res) {
@@ -131,23 +106,16 @@ export default async function handler(req, res) {
       }
     );
 
-    delivery = await experimental_verifyMcpEvent(
-      request,
-      {
-        path: "/api/jetpost-wake",
-      }
-    );
+    delivery = await experimental_verifyMcpEvent(request, {
+      path: "/api/jetpost-wake",
+    });
   } catch (error) {
-    // Temporary diagnostics. Never log secret values or message contents.
-    console.error(
-      "Webhook verification diagnostics:",
-      getSafeDiagnostics(req, body)
-    );
-
-    console.error(
-      "Connect event verification failed:",
-      error?.message
-    );
+    console.error("Connect event verification failed:", {
+      code: error?.code ?? null,
+      message: String(
+        error?.message ?? "Unknown verification error"
+      ).slice(0, 240),
+    });
 
     return send(
       res,
@@ -160,26 +128,25 @@ export default async function handler(req, res) {
   }
 
   try {
-    await processEvent(delivery);
+    await processEvent(delivery, getOidcToken(req));
 
     return res.status(204).end();
   } catch (error) {
     console.error("Event processing failed:", {
-      code: error?.code,
-      message: error?.message,
+      code: error?.code ?? null,
+      message: String(
+        error?.message ?? "Unknown processing error"
+      ).slice(0, 240),
     });
 
-    if (
-      error?.code === "unbound_subscription" ||
-      error?.code === "invalid_binding"
-    ) {
+    if (error?.code === "invalid_binding") {
       return send(res, 403, {
         ok: false,
         error: error.message,
       });
     }
 
-    // Retryable failures must not be acknowledged as successful.
+    // Missing bindings and processing failures are retryable.
     return send(res, 503, {
       ok: false,
       error: "Event processing failed.",
