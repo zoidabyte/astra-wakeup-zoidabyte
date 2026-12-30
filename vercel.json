@@ -3,6 +3,9 @@
     "api/jetpost-gemini-wake.js": {
       "maxDuration": 60
     },
+    "api/jetpost-register-wake.js": {
+      "maxDuration": 60
+    },
     "api/jetpost-wake.js": {
       "maxDuration": 10
     },
