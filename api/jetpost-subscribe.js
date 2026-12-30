@@ -4,6 +4,11 @@ import {
   experimental_subscribe,
 } from "@vercel/connect/mcp";
 
+import {
+  startAuthorization,
+  UserAuthorizationRequiredError,
+} from "@vercel/connect";
+
 import { timingSafeEqual } from "node:crypto";
 
 import {
@@ -11,7 +16,10 @@ import {
   saveSubscriptionBinding,
 } from "../lib/event-store.js";
 
-import { callJetpostTool, parseToolResult } from "../lib/jetpost-mcp.js";
+import {
+  callJetpostTool,
+  parseToolResult,
+} from "../lib/jetpost-mcp.js";
 
 const CONNECTOR = "jetpost/astra-jetpost";
 const JETPOST_URL = "https://www.jetpost.com/mcp";
@@ -53,6 +61,65 @@ function send(res, status, body) {
   return res.status(status).json(body);
 }
 
+function isAuthorizationRequired(error) {
+  return (
+    error instanceof UserAuthorizationRequiredError ||
+    /user authorization required|authorization required|consent required/i.test(
+      String(error?.message ?? "")
+    )
+  );
+}
+
+function extractAuthorizationUrl(error) {
+  const candidates = [
+    error?.url,
+    error?.challenge?.url,
+    error?.details?.challenge?.url,
+    error?.data?.challenge?.url,
+    error?.cause?.url,
+    error?.cause?.challenge?.url,
+    error?.response?.data?.challenge?.url,
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+
+    try {
+      const url = new URL(candidate);
+
+      if (url.protocol === "https:") {
+        return url.toString();
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+
+  return null;
+}
+
+async function createAuthorizationUrl(error) {
+  const existingUrl = extractAuthorizationUrl(error);
+
+  if (existingUrl) return existingUrl;
+
+  const authorization = await startAuthorization(
+    CONNECTOR,
+    TOKEN_PARAMS
+  );
+
+  if (
+    typeof authorization?.url === "string" &&
+    authorization.url.startsWith("https://")
+  ) {
+    return authorization.url;
+  }
+
+  throw new Error(
+    "Vercel Connect did not return a valid authorization URL."
+  );
+}
+
 async function reportWakeFailure(setupError) {
   try {
     const result = await callJetpostTool("wake_settings", {
@@ -61,7 +128,10 @@ async function reportWakeFailure(setupError) {
 
     return parseToolResult(result);
   } catch (error) {
-    console.error("Jetpost recovery call failed:", error?.message);
+    console.error(
+      "Jetpost recovery call failed:",
+      error?.message
+    );
 
     return {
       ok: false,
@@ -111,7 +181,10 @@ function getDeliveryModes(event) {
 function hasRequiredArguments(event) {
   const required = event.inputSchema?.required;
 
-  return Array.isArray(required) && required.length > 0;
+  return (
+    Array.isArray(required) &&
+    required.length > 0
+  );
 }
 
 async function reportUnavailable(reason, extra = {}) {
@@ -173,7 +246,9 @@ export default async function handler(req, res) {
       const result = await reportUnavailable(
         "Jetpost does not advertise message.for_you.",
         {
-          availableEvents: events.map((item) => item.name),
+          availableEvents: events.map(
+            (item) => item.name
+          ),
         }
       );
 
@@ -219,7 +294,10 @@ export default async function handler(req, res) {
       }
     );
 
-    if (!subscription?.id || !subscription?.connectorId) {
+    if (
+      !subscription?.id ||
+      !subscription?.connectorId
+    ) {
       throw new Error(
         "Connect returned an incomplete subscription."
       );
@@ -251,10 +329,38 @@ export default async function handler(req, res) {
       }
     );
   } catch (error) {
-    console.error("Jetpost subscription setup failed:", {
-      phase,
-      message: error?.message,
-    });
+    console.error(
+      "Jetpost subscription setup failed:",
+      {
+        phase,
+        message: error?.message,
+      }
+    );
+
+    if (isAuthorizationRequired(error)) {
+      try {
+        const authorizationUrl =
+          await createAuthorizationUrl(error);
+
+        return send(res, 403, {
+          ok: false,
+          error: "Jetpost authorization required.",
+          phase,
+          authorizationRequired: true,
+          authorizationUrl,
+          nextStep:
+            "Open authorizationUrl in your browser, approve access, then rerun the setup request.",
+        });
+      } catch (authorizationError) {
+        return send(res, 502, {
+          ok: false,
+          error: "Could not create authorization URL.",
+          phase,
+          detail: authorizationError?.message,
+          originalError: error?.message,
+        });
+      }
+    }
 
     let recovery = null;
 
